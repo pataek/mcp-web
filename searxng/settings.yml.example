@@ -1,0 +1,40 @@
+# SearXNG settings — generated from settings.yml.example by `make init`.
+# Docs: https://docs.searxng.org/admin/settings/index.html
+
+use_default_settings: true
+
+general:
+  instance_name: "mcp-web"
+  donation_url: false
+  contact_url: false
+  enable_metrics: false
+
+server:
+  # Replaced by `make init` with a random 64-char hex string.
+  secret_key: "CHANGE_ME_RUN_make_init"
+  limiter: false
+  image_proxy: false
+  method: "GET"
+
+ui:
+  static_use_hash: true
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "auto"
+  formats:
+    - html
+    - json
+
+# Engines below are disabled by default in upstream — enable the ones we use.
+# Add or remove freely; matches SEARXNG_ENGINES in .env.
+engines:
+  - name: duckduckgo
+    disabled: false
+  - name: brave
+    disabled: false
+  - name: wikipedia
+    disabled: false
+  - name: github
+    disabled: false
