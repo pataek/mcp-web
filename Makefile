@@ -1,72 +1,58 @@
 SHELL := /usr/bin/env bash
-COMPOSE ?= docker compose
 
-# Read MCP_PORT from .env if it exists, default to 3000.
-MCP_PORT ?= $(shell grep -E '^MCP_PORT=' .env 2>/dev/null | cut -d= -f2)
-MCP_PORT := $(if $(MCP_PORT),$(MCP_PORT),3000)
+IMAGE      ?= mcp-web:latest
+HOST       ?= your-host
+REMOTE_DIR ?= /opt/mcp
+MCP_PORT   ?= $(shell grep -E '^MCP_PORT=' .env 2>/dev/null | cut -d= -f2)
+MCP_PORT   := $(if $(MCP_PORT),$(MCP_PORT),3502)
 
-.PHONY: help init build up down restart logs logs-searxng ps shell health smoke clean
+.PHONY: help build test lint fmt vet check run image deploy health smoke clean
 
 help:
-	@echo "mcp-web — make targets"
+	@echo "mcp-web (Go) — make targets"
 	@echo ""
-	@echo "  init           First run: copy .env, generate SearXNG secret_key"
-	@echo "  build          Build the mcp-web image"
-	@echo "  up             Start mcp-web + searxng in the background"
-	@echo "  down           Stop and remove containers"
-	@echo "  restart        Restart mcp-web"
-	@echo "  logs           Follow mcp-web logs (Ctrl-C to exit)"
-	@echo "  logs-searxng   Follow searxng logs"
-	@echo "  ps             Show service status"
-	@echo "  shell          Open a shell inside the mcp-web container"
-	@echo "  health         curl http://127.0.0.1:$(MCP_PORT)/health"
-	@echo "  smoke          Send an MCP initialize request and print the response"
-	@echo "  clean          down + remove built image and volumes"
-
-init:
-	@if [ ! -f .env ]; then \
-		cp .env.example .env; \
-		echo ".env created from .env.example"; \
-	else \
-		echo ".env already exists — leaving it alone"; \
-	fi
-	@if [ ! -f searxng/settings.yml ]; then \
-		cp searxng/settings.yml.example searxng/settings.yml; \
-		echo "searxng/settings.yml created from settings.yml.example"; \
-	fi
-	@if grep -q "CHANGE_ME_RUN_make_init" searxng/settings.yml; then \
-		SECRET=$$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | xxd -p -c 64); \
-		if [ -z "$$SECRET" ]; then echo "ERROR: cannot generate secret (need openssl or xxd)"; exit 1; fi; \
-		sed -i.bak "s/CHANGE_ME_RUN_make_init/$$SECRET/" searxng/settings.yml; \
-		rm -f searxng/settings.yml.bak; \
-		echo "SearXNG secret_key generated"; \
-	else \
-		echo "SearXNG secret_key already set"; \
-	fi
+	@echo "  build     Compile the binary to ./bin/mcp-web"
+	@echo "  test      Run unit tests"
+	@echo "  lint      Run golangci-lint"
+	@echo "  fmt       gofmt -w on all sources"
+	@echo "  vet       go vet"
+	@echo "  check     fmt + vet + lint + test (run before committing)"
+	@echo "  run       Run locally (go run), PORT from .env or 3502"
+	@echo "  image     Build the Docker image ($(IMAGE))"
+	@echo "  deploy    docker save | ssh $(HOST) docker load + compose up in $(REMOTE_DIR)"
+	@echo "  health    curl http://127.0.0.1:$(MCP_PORT)/health"
+	@echo "  smoke     Send an MCP initialize request locally"
+	@echo "  clean     Remove ./bin"
 
 build:
-	$(COMPOSE) build
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/mcp-web ./cmd/mcp-web
 
-up: init
-	$(COMPOSE) up -d
+test:
+	go test ./...
 
-down:
-	$(COMPOSE) down
+lint:
+	golangci-lint run ./...
 
-restart:
-	$(COMPOSE) restart mcp-web
+fmt:
+	gofmt -w cmd/ internal/
 
-logs:
-	$(COMPOSE) logs -f --tail=100 mcp-web
+vet:
+	go vet ./...
 
-logs-searxng:
-	$(COMPOSE) logs -f --tail=100 searxng
+check: fmt vet lint test
 
-ps:
-	$(COMPOSE) ps
+run:
+	PORT=$(MCP_PORT) go run ./cmd/mcp-web
 
-shell:
-	$(COMPOSE) exec mcp-web sh
+image:
+	docker build -t $(IMAGE) .
+
+# Build locally, ship the image to the host, and bring the stack up.
+deploy: image
+	docker save $(IMAGE) | ssh $(HOST) 'sudo docker load'
+	ssh $(HOST) 'mkdir -p /tmp/mcp-web-deploy'
+	scp docker-compose.yaml .env $(HOST):/tmp/mcp-web-deploy/
+	ssh $(HOST) 'sudo mkdir -p $(REMOTE_DIR) && sudo cp /tmp/mcp-web-deploy/* $(REMOTE_DIR)/ && cd $(REMOTE_DIR) && sudo docker compose up -d'
 
 health:
 	@curl -fsS http://127.0.0.1:$(MCP_PORT)/health && echo
@@ -75,8 +61,8 @@ smoke:
 	@curl -sS -X POST http://127.0.0.1:$(MCP_PORT)/mcp \
 		-H 'Content-Type: application/json' \
 		-H 'Accept: application/json, text/event-stream' \
-		-d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}' \
+		-d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}' \
 		| head -c 1000; echo
 
 clean:
-	$(COMPOSE) down --rmi local -v
+	rm -rf bin

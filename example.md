@@ -1,51 +1,49 @@
 # Жизненный цикл запроса
 
-Подробный разбор того, что происходит между MCP-клиентом и `mcp-web` для
-двух типичных сценариев: поиск и чтение страницы. Дополнение к
-[README.md](./README.md).
+Разбор того, что происходит между MCP-клиентом и `mcp-web` для двух сценариев:
+поиск и чтение страницы. Дополнение к [README.md](./README.md).
 
----
+## Сценарий 1: `web_search`
 
-## Сценарий 1: `web_search` — найти что-то в интернете
-
-LLM получила задачу «найди новости про X». Вместо того чтобы пытаться
-самой ходить в Google, она вызывает MCP-инструмент `web_search`.
+Модель получает задачу «найди X» и вызывает инструмент `web_search` вместо того,
+чтобы самостоятельно обращаться к поисковику.
 
 ### Sequence diagram
 
 ```mermaid
 sequenceDiagram
     participant C as MCP-клиент (LLM)
-    participant S as mcp-web
-    participant H as Session manager
+    participant S as mcp-web (Streamable HTTP)
     participant T as web_search
     participant X as SearXNG
 
     Note over C,S: Фаза 1 — инициализация сессии
     C->>S: POST /mcp (initialize)
-    S->>H: создать сессию
-    H-->>C: 200 OK + Mcp-Session-Id
+    S-->>C: 200 OK + Mcp-Session-Id
 
     Note over C,S: Фаза 2 — вызов инструмента
     C->>S: POST /mcp (tools/call web_search) + Mcp-Session-Id
-    S->>H: найти сессию
-    H->>T: execute({ query, count })
+    S->>S: валидация аргументов по JSON-схеме (SDK)
+    S->>T: handler(ctx, input)
 
-    alt Cache hit
-        T-->>S: cached text
+    alt Cache hit (LRU)
+        T-->>S: cached results
     else Cache miss
         T->>X: GET /search?format=json&q=…
-        X-->>T: JSON [{title, url, description}, …]
-        T->>T: формат → пронумерованный список
+        X-->>T: JSON {results: [{title, url, content}, …]}
     end
 
-    T-->>S: tool result
-    S-->>C: 200 OK (SSE) — content[]
+    T->>T: text + structuredContent + resource_links
+    S-->>C: 200 OK (SSE) — content[] + structuredContent
 ```
+
+Жизненный цикл сессии Streamable HTTP (создание, `Mcp-Session-Id`, завершение)
+ведёт сам SDK; обработчик инструмента получает уже разобранные и проверенные по
+схеме аргументы.
 
 ### Что летит по сети
 
-**1. Запрос клиента → серверу:**
+**1. Запрос клиента:**
 
 ```json
 {
@@ -59,36 +57,24 @@ sequenceDiagram
 }
 ```
 
-**2. Запрос к SearXNG:**
+Перед вызовом обработчика SDK валидирует аргументы по объявленной схеме
+(`count` 1–10, `freshness` ∈ {pd,pw,pm,py} и т.д.); неверные значения
+отклоняются как ошибка инструмента.
+
+**2. Запрос к SearXNG** (отдельный HTTP-клиент без прокси — это внутренний сервис):
 
 ```
-GET http://searxng:8080/search?format=json&q=tokio+rust+runtime
+GET http://searxng:8080/search?format=json&categories=general
+   &q=tokio+rust+runtime
    &engines=duckduckgo,brave,wikipedia,github&language=en-US
 ```
 
-**3. SearXNG возвращает массив:**
+При заданном `freshness` добавляется `time_range` (`pd→day`, `pw→week`,
+`pm→month`, `py→year`).
 
-```json
-[
-  { "title": "Tokio - An async runtime for Rust",
-    "url": "https://tokio.rs/",
-    "content": "Tokio is an asynchronous runtime…" },
-  …
-]
-```
+**3. SearXNG возвращает JSON; берётся `results[].{title,url,content}`.**
 
-**4. mcp-web собирает результат в текст:**
-
-```
-[1] Tokio - An async runtime for Rust
-https://tokio.rs/
-Tokio is an asynchronous runtime…
-
-[2] tokio - crates.io
-…
-```
-
-**5. Ответ клиенту:**
+**4. Ответ клиенту** — три представления одновременно:
 
 ```json
 {
@@ -96,17 +82,30 @@ Tokio is an asynchronous runtime…
   "id": 42,
   "result": {
     "content": [
-      { "type": "text", "text": "[1] Tokio…\n\n[2] tokio - crates.io\n…" }
-    ]
+      { "type": "text", "text": "[1] Tokio…\n…\n[2] tokio - crates.io\n…" },
+      { "type": "resource_link", "uri": "https://tokio.rs/",
+        "name": "Tokio — An async runtime for Rust", "mimeType": "text/html" }
+    ],
+    "structuredContent": {
+      "results": [
+        { "title": "Tokio — An async runtime for Rust",
+          "url": "https://tokio.rs/",
+          "description": "Tokio is an asynchronous runtime…" }
+      ]
+    }
   }
 }
 ```
 
----
+Текстовый блок — для модели; `structuredContent` (по `outputSchema`) — для
+программного разбора; `resource_link` на каждый результат — чтобы агент вызвал
+`web_fetch` по готовой ссылке, а не реконструировал URL.
 
-## Сценарий 2: `web_fetch` — прочитать конкретную страницу
+Результаты кэшируются в памяти (LRU, 10 минут / 500 ключей; ключ — все аргументы).
 
-LLM увидела ссылку и хочет её содержимое.
+## Сценарий 2: `web_fetch`
+
+Модель получает ссылку и хочет её содержимое.
 
 ### Sequence diagram
 
@@ -119,20 +118,19 @@ sequenceDiagram
     participant W as Веб-страница
 
     C->>S: POST /mcp (tools/call web_fetch { url })
-    S->>T: execute({ url, max_length })
+    S->>T: handler(ctx, { url, max_length })
 
-    alt Cache hit
+    alt Cache hit (LRU)
         T-->>S: cached markdown
     else Cache miss
-        T->>G: dns.lookup(host)
-        G-->>T: IP
-        alt IP в private/loopback/link-local
+        T->>G: резолв хоста, проверка диапазонов
+        alt IP private/loopback/link-local/CGNAT
             T-->>S: error: SSRF blocked
         else Публичный IP
-            T->>W: GET url (через ProxyAgent, если HTTPS_PROXY задан)
-            W-->>T: HTML (gzip/br/deflate, до 5 MB, ≤5 редиректов)
-            T->>T: linkedom → Readability → turndown → markdown
-            T->>T: truncate до max_length по абзацам
+            T->>W: GET url (ProxyFromEnvironment; домены из NO_PROXY — напрямую)
+            Note over T,W: SSRF-проверка повторяется на каждом редиректе
+            W-->>T: HTML (≤5 МБ, ≤5 редиректов, gzip распакован)
+            T->>T: Readability → Markdown (фолбэк: title + meta description)
         end
     end
 
@@ -140,7 +138,17 @@ sequenceDiagram
     S-->>C: 200 OK (SSE) — content[]
 ```
 
-### Что превращается во что
+### Этапы внутри `web_fetch`
+
+| Шаг          | Что делает                                                                 |
+|--------------|---------------------------------------------------------------------------|
+| LRU lookup   | Ключ = url. TTL 1 час. `Cache-Control: no-store` не кэшируется.            |
+| SSRF-guard   | Резолв хоста через DNS; отказ при `127/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, IPv6 ULA/link-local. Проверяется и каждый редирект-хоп. |
+| HTTP-запрос  | `net/http`: `ResponseHeaderTimeout` 10 с, общий таймаут 20 с, ответ ≤ 5 МБ, ≤ 5 редиректов (цикл → отдельная ошибка). Прокси — из `HTTP(S)_PROXY`/`NO_PROXY`. |
+| Декомпрессия | gzip распаковывается прозрачно (`Accept-Encoding` не выставляется вручную). |
+| Readability  | Парсинг HTML → извлечение основного текста (убираются навигация, реклама, footer) → конвертация в Markdown. |
+| Fallback     | Если читаемого контента нет (SPA/заглушка) — возвращаются заголовок и meta description. |
+| Truncate     | Обрезка по границам абзацев (`\n\n`) до `max_length`, маркер `[…truncated]`. |
 
 **Вход:**
 
@@ -154,44 +162,32 @@ sequenceDiagram
 }
 ```
 
-**Этапы внутри `web_fetch`:**
-
-| Шаг                | Что делает                                                          |
-|--------------------|---------------------------------------------------------------------|
-| LRU lookup         | Ключ = url. TTL 1 час. Cache-Control: no-store не кэшируется.       |
-| SSRF-guard         | `dns.lookup` → если IP в `127/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, IPv6 ULA/link-local — отказ. |
-| `undici.request`   | `headersTimeout=10s`, `bodyTimeout=15s`, `maxResponseSize=5MB`. Через `ProxyAgent`, если задан `HTTPS_PROXY`. |
-| Декомпрессия       | gzip / brotli / deflate распаковываются вручную (`undici.request` это не делает сам). |
-| Readability        | `linkedom.parseHTML(html).document` → `@mozilla/readability` извлекает «основной текст», убирая навигацию, баннеры, footer. |
-| Turndown           | DOM → Markdown. `<script>`, `<style>`, `<iframe>`, `<svg>` удаляются. |
-| Truncate           | Режется по `\n\n`-границам до `max_length`, добавляется `[…truncated]` если срезали. |
-
 **Выход:**
 
 ```json
 {
   "result": {
     "content": [
-      { "type": "text",
-        "text": "# Example Domain\n\nThis domain is for use…" }
+      { "type": "text", "text": "# Example Domain\n\nSource: https://example.com/\n\nThis domain is for use…" }
     ]
   }
 }
 ```
 
-При HTTP-статусе ≥ 400 в результате выставляется `isError: true`, но
-содержимое всё равно отдаётся (LLM может решить, что делать дальше).
-
----
+При HTTP-статусе ≥ 400 результат помечается `isError: true` с пояснением
+(`401/403` — доступ закрыт, `404` — страница не найдена, `429` — лимит), чтобы
+модель не переходила к перебору ссылок вслепую. Цикл редиректов возвращается
+отдельной понятной ошибкой.
 
 ## Важные нюансы
 
-- **MCP-сессии — per-client.** На каждое `initialize` создаётся отдельный
-  `McpServer` (SDK не разрешает делить один `Server` между транспортами).
-- **SSE на стороне ответа.** Тело ответа — `text/event-stream`. Это
-  единственный способ для streaming-инструментов в Streamable HTTP, так что
-  даже короткие ответы приходят как один SSE-frame.
-- **Кэш — внутрипроцессный.** При рестарте контейнера кэш теряется. Нет
-  Redis, нет диска — намеренно, чтобы не плодить движущиеся части.
-- **Без auth.** Сервер рассчитан на доверенную (домашнюю/локальную) сеть.
-  Для внешнего деплоя поставьте reverse-proxy с авторизацией перед `/mcp`.
+- **Сессии ведёт SDK.** Жизненный цикл Streamable HTTP (создание сессии,
+  `Mcp-Session-Id`, завершение) обрабатывает официальный go-sdk.
+- **SSE на стороне ответа.** Тело ответа — `text/event-stream`; даже короткие
+  ответы приходят одним SSE-фреймом.
+- **Кэш внутрипроцессный.** При рестарте контейнера теряется — без Redis и диска,
+  намеренно, чтобы не плодить движущиеся части.
+- **Маршрутизация прокси детерминирована.** Решает сервер по `NO_PROXY`, а не
+  модель: перечисленные домены идут напрямую, остальное — через прокси.
+- **Без аутентификации.** Сервис рассчитан на доверенную сеть; для внешнего
+  доступа авторизацию выполняет внешний reverse-proxy.

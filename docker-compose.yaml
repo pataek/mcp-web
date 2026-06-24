@@ -1,9 +1,13 @@
+# Deploy-only compose for mcp-web. The image is built separately (see Dockerfile)
+# and loaded onto the host via `docker save | ssh docker load` — there is no
+# `build:` here on purpose. SearXNG is an external, shared service, so it is not
+# defined here; mcp-web reaches it over the external `shared` network.
 services:
   mcp-web:
-    build: .
     image: mcp-web:latest
     container_name: mcp-web
     restart: unless-stopped
+
     read_only: true
     tmpfs:
       - /tmp
@@ -11,44 +15,29 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    pids_limit: 128
-    mem_limit: 256m
+    pids_limit: 64
+    mem_limit: 64m
     cpus: 0.5
+
     ports:
-      - "${MCP_PORT:-3000}:8080"
+      - "${MCP_PORT:-3502}:8080"
+
     environment:
       - PORT=8080
-      - SEARXNG_URL=http://searxng:8080
+      - SEARXNG_URL=${SEARXNG_URL:-http://searxng:8080}
       - SEARXNG_ENGINES=${SEARXNG_ENGINES:-duckduckgo,brave,wikipedia,github}
       - SEARXNG_LANGUAGE=${SEARXNG_LANGUAGE:-en-US}
       - SEARXNG_TIMEOUT_MS=${SEARXNG_TIMEOUT_MS:-10000}
-      - MAX_SESSIONS=${MAX_SESSIONS:-64}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      # Outbound proxy for web_fetch. NO_PROXY is honored natively by Go: list
+      # internal hosts and any domains that must bypass the proxy.
       - HTTPS_PROXY=${HTTPS_PROXY:-}
-    depends_on:
-      searxng:
-        condition: service_healthy
-    networks:
-      - mcpnet
+      - NO_PROXY=${NO_PROXY:-searxng,localhost,127.0.0.1}
 
-  searxng:
-    image: searxng/searxng:latest
-    container_name: mcp-web-searxng
-    restart: unless-stopped
-    volumes:
-      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
-    environment:
-      - INSTANCE_NAME=mcp-web
-      - BASE_URL=http://localhost:8080/
+    # HEALTHCHECK is defined in the image (the binary's -healthcheck flag).
     networks:
-      - mcpnet
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz | grep -q OK || exit 1"]
-      interval: 30s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
+      - shared
 
 networks:
-  mcpnet:
-    driver: bridge
+  shared:
+    external: true

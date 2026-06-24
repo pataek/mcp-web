@@ -1,28 +1,27 @@
-ARG UID=986
-ARG GID=978
+# --- build stage ---
+FROM golang:1.26-alpine AS build
+WORKDIR /src
 
-FROM node:22-alpine AS deps
-WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --no-audit --no-fund
+# Cache deps first.
+COPY go.mod go.sum ./
+RUN go mod download
 
-FROM node:22-alpine AS runtime
-ARG UID
-ARG GID
-RUN addgroup -g "$GID" mcp && adduser -u "$UID" -G mcp -D mcp
-WORKDIR /app
-COPY --from=deps --chown=$UID:$GID /app/node_modules ./node_modules
-COPY --chown=$UID:$GID package.json ./
-COPY --chown=$UID:$GID src/ ./src/
+COPY . .
+# Static, stripped binary. CGO off so it runs on distroless/static.
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/mcp-web ./cmd/mcp-web
 
-USER mcp
+# --- runtime stage ---
+# distroless/static provides CA certs (needed for HTTPS fetch) and a nonroot
+# user (uid 65532); no shell, no package manager — minimal attack surface.
+FROM gcr.io/distroless/static-debian12:nonroot
 
-ENV NODE_ENV=production \
-    PORT=8080
+COPY --from=build /out/mcp-web /mcp-web
 
+ENV PORT=8080
 EXPOSE 8080
+USER nonroot
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:8080/health >/dev/null 2>&1 || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=3s --retries=3 \
+  CMD ["/mcp-web", "-healthcheck"]
 
-CMD ["node", "src/index.js"]
+ENTRYPOINT ["/mcp-web"]

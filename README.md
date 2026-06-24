@@ -1,239 +1,187 @@
 # mcp-web
 
-Локальный MCP-сервер с двумя инструментами для LLM-клиентов:
+MCP-сервер с двумя инструментами для LLM-агентов: поиск в вебе и чтение страниц.
 
-- **`web_search`** — поиск в интернете через [SearXNG](https://docs.searxng.org/)
-  (DuckDuckGo / Brave / Wikipedia / GitHub и др.). Возвращает список
-  `{title, url, description}`.
-- **`web_fetch`** — загрузка страницы и превращение её в чистый Markdown
-  через [Readability](https://github.com/mozilla/readability) + Turndown.
+- `web_search` — поиск через [SearXNG](https://docs.searxng.org/); возвращает список
+  результатов (заголовок, ссылка, сниппет) и resource-links на найденные URL.
+- `web_fetch` — загрузка страницы и извлечение основного текста в Markdown
+  (Readability), без меню, рекламы и скриптов.
 
-Подключается к [opencode](https://github.com/opencode-ai/opencode), Roo Code,
-Cline и любому другому MCP-клиенту по [Streamable HTTP](https://modelcontextprotocol.io/specification/draft/basic/transports#streamable-http).
+Транспорт — [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports),
+протокол MCP `2025-11-25`. Совместим с opencode, Roo Code, Cline, OpenClaw и любым
+MCP-клиентом поверх HTTP.
 
-Запускается в Docker одной командой. SearXNG поднимается рядом — внешние сервисы
-не нужны.
+Реализован на Go, поставляется одним статическим бинарём в distroless-образе (~13 МБ).
 
----
+## Назначение
 
-## Что это и зачем
+У языковой модели нет прямого доступа в интернет. MCP — стандартный способ дать
+агенту инструменты и позволить ему самому решать, когда их вызывать:
 
-LLM (Claude, GPT-4 и т.п.) не имеют прямого доступа в интернет. **Model Context
-Protocol (MCP)** — это стандартный способ дать модели «инструменты»: маленькие
-HTTP-функции, которые она может вызвать.
+- запрос «найди X» → агент вызывает `web_search` → получает список ссылок;
+- запрос «прочитай страницу» → `web_fetch` → получает Markdown с основным текстом.
 
-`mcp-web` — такой набор инструментов, упакованный в один сервер:
+Альтернатива — учить каждого клиента работать с поисковым API напрямую — приводит
+к дублированию одной и той же логики: разбор выдачи, чтение страниц, защита от
+обращений во внутреннюю сеть. Сервер собирает это в одном месте за единым URL.
 
-- LLM просит «найди в интернете X» → клиент дёргает `web_search` → получает
-  список ссылок.
-- LLM просит «прочитай вот эту страницу» → клиент дёргает `web_fetch` →
-  получает чистый Markdown без меню, рекламы и баннеров.
+### SearXNG
 
-Поиск идёт через **SearXNG** — мета-поисковик, который агрегирует результаты
-с DuckDuckGo, Brave, Wikipedia и т.д. без передачи ваших данных Google/Bing.
+SearXNG — self-hosted метапоисковик. Собственного индекса у него нет: на каждый
+запрос он опрашивает Google, Brave, DuckDuckGo, Wikipedia и другие движки,
+агрегирует их выдачу и отдаёт единым JSON. Преимущества — отсутствие прямой
+передачи запросов в Google/Bing и управление набором движков, локалью и свежестью.
 
----
+Это **внешний сервис**; в репозитории его нет намеренно. SearXNG разворачивается
+отдельно (есть [официальный docker-образ](https://github.com/searxng/searxng-docker))
+и может быть общим для нескольких потребителей. `web_search` обращается к нему по
+адресу из `SEARXNG_URL`.
 
-## Быстрый старт
+Разделение ответственности: SearXNG отвечает за поиск, mcp-web — за то, чтобы поиск
+и чтение страниц стали инструментами, которые понимает MCP-агент.
 
-Нужны только `docker` (с плагином `compose`) и `make`.
+## Запуск
+
+Требуется Go 1.26+.
 
 ```bash
-git clone https://github.com/<you>/mcp-web.git
-cd mcp-web
-make init      # создаст .env и searxng/settings.yml, сгенерирует секретный ключ
-make up        # поднимет mcp-web + searxng
-make health    # → {"status":"ok","proxy":false}
+export SEARXNG_URL=http://localhost:8080   # адрес доступного SearXNG
+make run                                   # go run, порт из .env или 3502
+curl localhost:3502/health                 # {"status":"ok","proxy":false}
 ```
 
-Сервер слушает на `http://localhost:3000/mcp` (порт настраивается через
-`MCP_PORT` в `.env`).
+Сборка образа и деплой:
 
-Полный список команд: `make help`.
+```bash
+make image            # docker build → mcp-web:latest
+make deploy           # docker save | ssh load на хост + docker compose up
+```
 
----
+`docker-compose.yaml` предназначен только для развёртывания (без `build:`). SearXNG
+в нём не объявлен: сервер подключается к внешней сети `shared` и обращается к
+соседнему контейнеру `searxng`. Сеть и адрес настраиваются под конкретную
+инфраструктуру.
 
-## Подключение к MCP-клиенту
+Остальные цели — `make help` (`build`, `test`, `lint`, `check`, `smoke`).
 
-Любой клиент, поддерживающий **Streamable HTTP** транспорт, ходит на `/mcp`.
+## Подключение клиента
 
-### opencode
+Клиент со Streamable-HTTP транспортом обращается на `/mcp`.
 
-`~/.config/opencode/opencode.json`:
+opencode (`~/.config/opencode/opencode.json`):
 
 ```json
 {
   "mcp": {
-    "web": {
-      "type": "remote",
-      "url": "http://localhost:3000/mcp"
-    }
+    "web": { "type": "remote", "url": "http://your-host:3502/mcp" }
   }
 }
 ```
 
-### Roo Code / Cline (VS Code)
+Roo Code и Cline — MCP-сервер типа `streamable-http` с тем же URL. Claude Desktop
+поддерживает только stdio, поэтому требует мост
+[`mcp-remote`](https://github.com/geelen/mcp-remote).
 
-В настройках MCP добавьте сервер с типом `streamable-http` и URL
-`http://localhost:3000/mcp`.
+## Инструменты
 
-### Claude Desktop
+### web_search
 
-Claude Desktop пока поддерживает только stdio-транспорт «из коробки» — для
-HTTP-MCP используйте мост вроде [`mcp-remote`](https://github.com/geelen/mcp-remote).
+| Параметр    | Тип                | Default | |
+|-------------|--------------------|---------|--|
+| `query`     | string             | —       | обязательный |
+| `count`     | int 1–10           | 5       | число результатов |
+| `freshness` | `pd`/`pw`/`pm`/`py` | —       | day / week / month / year |
+| `language`  | string             | env     | BCP-47, например `ru-RU` |
+| `country`   | string             | —       | ISO-код страны, если не задан `language` |
 
----
+Ответ содержит три представления одновременно: текстовый список для модели,
+`structuredContent` (массив `{title, url, description}` по `outputSchema`) и
+`resource_link` на каждый результат — чтобы агент вызывал `web_fetch` по готовой
+ссылке, а не реконструировал URL из текста.
 
-## Архитектура
+### web_fetch
 
-```
-┌─────────────────┐  POST /mcp  ┌─────────────────────────────────────┐
-│  MCP-клиент     │────────────▶│  mcp-web (Node.js, Streamable HTTP) │
-│  (LLM, IDE,     │◀────────────│                                     │
-│   терминал)     │   SSE       │  ┌──────────────┐ ┌──────────────┐  │
-└─────────────────┘             │  │  web_search  │ │  web_fetch   │  │
-                                │  │  + LRU кэш   │ │  + LRU кэш   │  │
-                                │  └──────┬───────┘ └──────┬───────┘  │
-                                │         │                │          │
-                                └─────────┼────────────────┼──────────┘
-                                          │                │
-                                          ▼                ▼
-                                 ┌────────────────┐  ┌──────────────┐
-                                 │    SearXNG     │  │   Интернет   │
-                                 │ (контейнер     │  │  (через      │
-                                 │  рядом)        │  │  HTTPS_PROXY │
-                                 │                │  │  если задан) │
-                                 └───────┬────────┘  └──────┬───────┘
-                                         │                  │
-                                         ▼                  ▼
-                                 (DDG/Brave/Wiki/    HTML → Readability
-                                  GitHub → JSON)     → turndown
-                                                     → Markdown
-```
+| Параметр     | Тип             | Default | |
+|--------------|-----------------|---------|--|
+| `url`        | URL             | —       | обязательный |
+| `max_length` | int 500–100000  | 20000   | предел длины Markdown |
 
-### Поток `web_search`
+Поведение:
 
-1. Клиент: `tools/call web_search { query, count, freshness?, language?, country? }`.
-2. Кэш-ключ = все аргументы. LRU 500 записей, TTL 10 минут.
-3. Промах кэша → SearXNG `/search?format=json` с движками из `SEARXNG_ENGINES`.
-4. Ответ — пронумерованный список `[1] title / description / url`.
+- SSRF-проверка хоста и каждого редиректа — приватные, loopback, link-local и CGNAT
+  адреса отклоняются, чтобы исключить обращение модели к внутренним сервисам;
+- таймауты, ограничение ответа 5 МБ, не более 5 редиректов (цикл редиректов
+  возвращается отдельной понятной ошибкой);
+- при пустом результате Readability (JS-страница, заглушка) возвращаются заголовок
+  и meta-description вместо пустого ответа;
+- для статусов 401/403/404/429 формируется пояснение, что произошло и как
+  действовать, — чтобы агент не переходил к перебору ссылок вслепую.
 
-### Поток `web_fetch`
+Оба инструмента помечены `readOnlyHint` и `openWorldHint`.
 
-1. Клиент: `tools/call web_fetch { url, max_length? }`.
-2. Кэш-ключ = URL. LRU 100 записей, TTL 1 час. `Cache-Control: no-store`
-   уважается — такие ответы не кэшируются.
-3. **SSRF-guard**: `dns.lookup` → если IP попадает в private/loopback/link-local
-   диапазон — запрос блокируется.
-4. `undici.request` (с `ProxyAgent`, если задан `HTTPS_PROXY`); таймауты,
-   `maxResponseSize=5MB`, ≤5 редиректов; ручная распаковка gzip/br/deflate.
-5. HTML → `linkedom` → `@mozilla/readability` → `turndown` → Markdown,
-   обрезанный по `max_length` (по абзацам, с маркером `[…truncated]`).
-
-### MCP lifecycle
-
-- `POST /mcp` без `Mcp-Session-Id` и без `initialize` → 400.
-- `POST /mcp` с `initialize` → создаётся `StreamableHTTPServerTransport` +
-  `McpServer` per-сессия, в ответе `Mcp-Session-Id`.
-- `GET /mcp` (server→client SSE), `DELETE /mcp` — стандарт спеки.
-- LRU сессий: при переполнении (`MAX_SESSIONS`) старейшая закрывается.
-- Если задан `ALLOWED_ORIGINS` — браузерные запросы вне списка получают 403
-  (защита от DNS-rebinding). Запросы без `Origin` (curl, не-браузерные клиенты)
-  пропускаются.
-
----
-
-## Инструменты — параметры
-
-### `web_search`
-
-| Параметр    | Тип             | Default | Описание                                                                |
-|-------------|-----------------|---------|-------------------------------------------------------------------------|
-| `query`     | string          | —       | Поисковый запрос (обязательный).                                        |
-| `count`     | int 1..10       | 5       | Сколько результатов вернуть.                                            |
-| `freshness` | `pd`/`pw`/`pm`/`py` | —   | Свежесть: day / week / month / year.                                    |
-| `language`  | string          | env     | BCP-47 locale, напр. `ru-RU`. По умолчанию — `SEARXNG_LANGUAGE`.        |
-| `country`   | string          | —       | ISO-код страны.                                                         |
-
-### `web_fetch`
-
-| Параметр     | Тип        | Default | Описание                                                |
-|--------------|------------|---------|---------------------------------------------------------|
-| `url`        | URL        | —       | Полный URL страницы.                                    |
-| `max_length` | int 500..100000 | 20000 | Максимальная длина возвращаемого Markdown в символах. |
-
-Оба инструмента помечены `readOnlyHint: true`, `openWorldHint: true` —
-клиент видит их как безопасные read-only.
-
----
+Результаты кэшируются в памяти (LRU): поиск — 10 минут / 500 ключей, страницы —
+1 час / 100 ключей. Заголовок `Cache-Control: no-store` учитывается.
 
 ## Конфигурация
 
-Все переменные читаются из окружения. Шаблон — `.env.example`.
+Параметры читаются из окружения; шаблон — `.env.example`.
 
-| Переменная           | Default                                  | Зачем                                              |
-|----------------------|------------------------------------------|----------------------------------------------------|
-| `MCP_PORT`           | `3000`                                   | Порт на хосте (внутри контейнера всегда `8080`).   |
-| `SEARXNG_URL`        | `http://searxng:8080`                    | Адрес SearXNG. В compose это сосед-контейнер.     |
-| `SEARXNG_ENGINES`    | `duckduckgo,brave,wikipedia,github`      | Какие движки использовать.                         |
-| `SEARXNG_LANGUAGE`   | `en-US`                                  | Локаль по умолчанию.                               |
-| `SEARXNG_TIMEOUT_MS` | `10000`                                  | Таймаут на запрос к SearXNG.                       |
-| `MAX_SESSIONS`       | `64`                                     | Размер LRU MCP-сессий.                             |
-| `ALLOWED_ORIGINS`    | пусто                                    | CSV доменов для браузерных Origin (DNS-rebinding). |
-| `HTTPS_PROXY`        | пусто                                    | Исходящий HTTPS-прокси для `web_fetch`.            |
+| Переменная           | Default                             | |
+|----------------------|-------------------------------------|--|
+| `PORT`               | `8080`                              | порт внутри контейнера |
+| `MCP_PORT`           | `3502`                              | порт на хосте (compose) |
+| `SEARXNG_URL`        | `http://searxng:8080`               | адрес SearXNG |
+| `SEARXNG_ENGINES`    | `duckduckgo,brave,wikipedia,github` | список движков |
+| `SEARXNG_LANGUAGE`   | `en-US`                             | локаль по умолчанию |
+| `SEARXNG_TIMEOUT_MS` | `10000`                             | таймаут запроса к SearXNG |
+| `ALLOWED_ORIGINS`    | пусто                               | CSV допустимых браузерных Origin |
+| `HTTPS_PROXY`        | пусто                               | исходящий прокси для `web_fetch` |
+| `NO_PROXY`           | `searxng,localhost,127.0.0.1`       | исключения из прокси |
 
-Чтобы поменять список движков — правьте *одновременно* `SEARXNG_ENGINES`
-в `.env` и блок `engines:` в `searxng/settings.yml` (нужный движок должен быть
-включён на стороне SearXNG).
+`NO_PROXY` обрабатывается стандартными средствами Go. Перечисленные домены идут в
+обход прокси — это нужно для внутренних сервисов и любых хостов, которые должны
+быть доступны напрямую.
 
----
+Набор движков задаётся в двух местах: `SEARXNG_ENGINES` и `engines:` в конфигурации
+SearXNG. Движок должен быть включён на стороне SearXNG, иначе результаты будут пустыми.
 
 ## Безопасность
 
-- Контейнер крутится под non-root, `read_only` rootfs, `cap_drop: ALL`,
-  `no-new-privileges`, лимиты по памяти/CPU/PIDs.
-- **Auth нет.** Подразумевается домашняя/локальная сеть. Если выставляете
-  наружу — поставьте reverse-proxy с авторизацией.
-- **SSRF-guard** в `web_fetch` режет приватные диапазоны (RFC1918, loopback,
-  link-local, CGNAT, IPv6 ULA/link-local) после DNS-резолва — чтобы LLM
-  случайно не вычитала содержимое внутреннего сервиса.
-- `ALLOWED_ORIGINS` — защита от DNS-rebinding. Для браузерных клиентов
-  обязательно перечислите ваш origin.
+Аутентификация не предусмотрена: сервис рассчитан на доверенную локальную сеть. При
+публикации наружу авторизацию обеспечивает внешний reverse-proxy.
 
----
+- SSRF-guard в `web_fetch` (включая редиректы) блокирует обращения к `192.168.x`,
+  `127.x`, link-local и прочим внутренним адресам;
+- `ALLOWED_ORIGINS` отсекает посторонние браузерные Origin (защита от
+  DNS-rebinding); запросы без заголовка `Origin` (curl, не-браузерные клиенты)
+  пропускаются;
+- контейнер запускается под non-root с `read_only` rootfs, `cap_drop: ALL`,
+  `no-new-privileges` и лимитами по памяти, CPU и числу процессов.
 
-## Структура репо
+## Структура
 
 ```
-src/
-  index.js              entrypoint
-  config.js             env → константы
-  http/
-    server.js           node:http, роуты /health и /mcp
-    mcp-handler.js      MCP lifecycle, Origin-check, LRU сессий
-  mcp/
-    server.js           McpServer + instructions + registerTool
-    instructions.js     текст «когда звать что»
-  tools/
-    web-search.js       zod-схема → backends/searxng + LRU
-    web-fetch.js        zod-схема → fetch/http-client + readability + LRU
-  backends/
-    searxng.js          undici, engines/freshness/language
-  fetch/
-    http-client.js      undici Agent/ProxyAgent + декомпрессия
-    ssrf-guard.js       dns.lookup + private-range check
-    readability.js      linkedom + Readability + turndown → markdown
-  cache/
-    lru.js              Map-based LRU + TTL
-
-searxng/
-  settings.yml.example  шаблон конфигурации SearXNG
-docker-compose.yaml     mcp-web + searxng
-Dockerfile              multi-stage, node:22-alpine
-Makefile                init / up / down / logs / health / smoke
+cmd/mcp-web/        entrypoint, флаги, graceful shutdown
+internal/
+  config/           разбор окружения
+  httpapi/          net/http: /health и /mcp, origin-check
+  mcpserver/        сборка MCP-сервера, instructions
+  tools/            web_search, web_fetch (схемы и обработчики)
+  searxng/          клиент SearXNG
+  fetch/            http-клиент, SSRF-guard, Readability → Markdown
 ```
 
----
+Сервер построен на официальном
+[go-sdk](https://github.com/modelcontextprotocol/go-sdk); жизненный цикл сессий
+Streamable HTTP ведёт сам SDK. Извлечение контента —
+[readeck/go-readability](https://codeberg.org/readeck/go-readability), конвертация
+HTML→Markdown — [html-to-markdown](https://github.com/JohannesKaufmann/html-to-markdown).
+
+## Ограничения
+
+JavaScript не исполняется (headless-браузер не используется намеренно — ради
+размера образа и простоты). Пагинация поиска и категории news/images не
+поддерживаются. Для SPA-страниц `web_fetch` возвращает только заголовок и описание.
 
 ## Лицензия
 

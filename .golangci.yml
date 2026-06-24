@@ -1,0 +1,28 @@
+version: "2"
+
+run:
+  timeout: 3m
+
+linters:
+  default: standard
+  # standard = errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - bodyclose    # HTTP response bodies must be closed
+    - gocritic     # opinionated correctness/style checks
+    - misspell     # typos in comments/strings
+    - revive       # golint successor
+    - unconvert    # redundant type conversions
+    - gosec        # security issues
+  settings:
+    gosec:
+      excludes:
+        - G107  # variable URL in HTTP request: that is the whole point of web_fetch; guarded by SSRF
+    revive:
+      rules:
+        - name: exported
+          disabled: true  # we already document exported symbols selectively
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
